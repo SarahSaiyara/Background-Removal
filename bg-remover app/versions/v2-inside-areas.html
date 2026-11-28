@@ -1,0 +1,270 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Background remover</title>
+<style>
+body{font-family:system-ui,sans-serif;max-width:920px;margin:20px auto;padding:0 16px;line-height:1.5}
+.row{display:flex;flex-wrap:wrap;gap:6px 18px;align-items:center;margin:8px 0}
+.box{border:1px solid #bbb;border-radius:6px;background:#f6f6f6;padding:6px 10px}
+button{padding:6px 12px;cursor:pointer}button.on{background:#333;color:#fff}
+.vw{height:58vh;overflow:auto;border:1px solid #888;cursor:grab;user-select:none}
+.vw canvas{display:block}
+.checker{background:conic-gradient(#ccc 25%,#fff 0 50%,#ccc 0 75%,#fff 0) 0 0/16px 16px}
+.white{background:#fff}.black{background:#000}.magenta{background:#f0f}
+#log{white-space:pre-wrap;color:#444}small{color:#666}
+.sw{display:inline-block;width:12px;height:12px;border-radius:2px;vertical-align:-1px;margin-right:3px}
+</style></head><body>
+<h2>White / black background remover</h2>
+<p>Pick images, check the result on the preview, then press Download. Output is a PNG at the original size. Nothing is uploaded.</p>
+<div class="row"><input type="file" id="f" accept="image/*" multiple><select id="sel"></select></div>
+<div class="row">
+<label>Background <select id="bg"><option value="auto">Auto-detect</option><option value="white">White</option><option value="black">Black</option></select></label>
+<label>Mode <select id="mode"><option value="solid">Solid object (keeps white/black parts inside)</option><option value="glow">Glow / smoke / shadow (soft see-through)</option></select></label>
+</div>
+<div class="row">
+<label>Tolerance <input type="range" id="tol" min="0" max="80" value="12"> <span id="tv">12</span></label>
+<label>Edge softness <input type="range" id="soft" min="1" max="80" value="30"> <span id="sv">30</span></label>
+<label>Shrink edge <input type="range" id="shrink" min="0" max="3" value="0"> <span id="kv">0</span> px</label>
+<label><input type="checkbox" id="trim"> Trim empty space</label>
+</div>
+
+<div class="row box"><b>Inside areas:</b>
+<label><select id="inner">
+<option value="off">Leave them alone (remove outside only)</option>
+<option value="pick">Pick: click an area to remove it</option>
+<option value="all">Remove all, click an area to keep it (eye whites etc.)</option>
+</select></label>
+<label>Ignore areas smaller than <input type="range" id="minA" min="0" max="2000" value="0"> <span id="mv">0</span> px <small>(Remove-all mode)</small></label>
+<label><input type="checkbox" id="hl" checked> Highlight areas</label>
+<button id="clr">Reset my clicks</button>
+</div>
+<small id="innerHint"></small>
+
+<div class="row"><b>View on:</b>
+<button data-bg="checker" class="on">Transparent</button><button data-bg="white">White</button><button data-bg="black">Black</button><button data-bg="magenta">Magenta</button>
+<label><input type="checkbox" id="orig"> Show original</label>
+<b>Zoom:</b><button id="zo">-</button><button id="zi">+</button><button id="zf">Fit</button><button id="z1">100%</button><span id="zl"></span>
+</div>
+<div id="vw" class="vw checker"><canvas id="pv"></canvas></div>
+<small>Scroll wheel zooms, drag to move around. Use Magenta or Black/White to spot leftover halos.</small>
+<div class="row"><button id="dl" disabled>Download</button></div>
+<p id="log">Step 1: choose your image(s).</p>
+<script>
+const $=id=>document.getElementById(id),log=t=>$('log').textContent=t;
+let items=[],cur=0,zoom=1,resC=null,timer=0;
+const blobBytes=c=>new Promise(r=>c.toBlob(b=>b.arrayBuffer().then(a=>r(new Uint8Array(a))),'image/png'));
+
+/* opt = {inner:'off'|'pick'|'all', minA:number, marks:Set of pixel indexes the user clicked}
+   returns info about the inside areas (for the highlight + clicking), or null */
+function removeBG(d,W,H,B,mode,tol,soft,shrink,opt){
+ const p=d.data,N=W*H,black=B[0]+B[1]+B[2]<384;
+ if(mode==='glow'){
+  for(let k=0;k<N*4;k+=4){
+   let a;
+   if(black){a=Math.max(p[k],p[k+1],p[k+2]);if(a)for(let j=0;j<3;j++)p[k+j]=Math.min(255,p[k+j]*255/a)}
+   else{a=255-Math.min(p[k],p[k+1],p[k+2]);if(a)for(let j=0;j<3;j++)p[k+j]=Math.max(0,Math.min(255,(p[k+j]-255+a)*255/a))}
+   p[k+3]=a;
+  }
+  return null;
+ }
+ const dist=i=>{const k=i*4;return Math.max(Math.abs(p[k]-B[0]),Math.abs(p[k+1]-B[1]),Math.abs(p[k+2]-B[2]))};
+ const bg=new Uint8Array(N),ring=new Uint8Array(N),st=[];
+ const push=i=>{if(!bg[i]&&dist(i)<=tol){bg[i]=1;st.push(i)}};
+ for(let x=0;x<W;x++){push(x);push((H-1)*W+x)}
+ for(let y=0;y<H;y++){push(y*W);push(y*W+W-1)}
+ while(st.length){const i=st.pop(),x=i%W;
+  if(x>0)push(i-1);if(x<W-1)push(i+1);if(i>=W)push(i-W);if(i<N-W)push(i+W)}
+
+ /* ---- inside areas: every separate patch of background-coloured pixels that the outside flood fill could not reach ---- */
+ let info=null,lab=null,rem=null;
+ if(opt.inner!=='off'){
+  lab=new Int32Array(N);const area=[0];let n=0;
+  const ok=j=>!bg[j]&&!lab[j]&&dist(j)<=tol;
+  for(let s=0;s<N;s++){
+   if(!ok(s))continue;
+   n++;lab[s]=n;let cnt=0;const sk=[s];
+   while(sk.length){
+    const i=sk.pop(),x=i%W;cnt++;
+    if(x>0&&ok(i-1)){lab[i-1]=n;sk.push(i-1)}
+    if(x<W-1&&ok(i+1)){lab[i+1]=n;sk.push(i+1)}
+    if(i>=W&&ok(i-W)){lab[i-W]=n;sk.push(i-W)}
+    if(i<N-W&&ok(i+W)){lab[i+W]=n;sk.push(i+W)}
+   }
+   area[n]=cnt;
+  }
+  const mk=new Set();for(const idx of opt.marks)if(lab[idx])mk.add(lab[idx]);
+  rem=new Set();
+  for(let l=1;l<=n;l++){
+   if(opt.inner==='pick'){if(mk.has(l))rem.add(l)}          // pick mode: clicked = remove
+   else if(area[l]>=opt.minA&&!mk.has(l))rem.add(l);         // all mode: clicked = keep
+  }
+  if(rem.size)for(let i=0;i<N;i++)if(lab[i]&&rem.has(lab[i]))bg[i]=1;
+  info={lab,rem,W,H};
+ }
+ /* ---- end inside areas ---- */
+
+ const near=(i,A,v)=>{const x=i%W;return(x>0&&A[i-1]===v)||(x<W-1&&A[i+1]===v)||(i>=W&&A[i-W]===v)||(i<N-W&&A[i+W]===v)};
+ for(let s=0;s<shrink;s++){const m=[];for(let i=0;i<N;i++)if(!bg[i]&&near(i,bg,1))m.push(i);for(const i of m)bg[i]=1}
+ for(let i=0;i<N;i++)if(!bg[i]&&near(i,bg,1))ring[i]=1;
+ for(let i=0;i<N;i++)if(!bg[i]&&!ring[i]&&near(i,ring,1))ring[i]=2;
+ for(let i=0;i<N;i++){
+  const k=i*4;
+  if(bg[i]){p[k]=p[k+1]=p[k+2]=p[k+3]=0;continue}
+  if(lab&&lab[i]&&!rem.has(lab[i]))continue;   // an inside area you chose to keep stays fully solid
+  if(!ring[i])continue;
+  const a=Math.min(1,Math.max(0,(dist(i)-tol)/soft));
+  if(a>=1)continue;
+  if(a<=0){p[k]=p[k+1]=p[k+2]=p[k+3]=0;continue}
+  for(let j=0;j<3;j++)p[k+j]=Math.max(0,Math.min(255,(p[k+j]-(1-a)*B[j])/a));
+  p[k+3]=Math.round(a*255);
+ }
+ return info;
+}
+async function loadImg(f){
+ if(!f.size)throw new Error('"'+f.name+'" is empty (0 KB). If it is stored in OneDrive/iCloud/Google Drive, download it to your computer first.');
+ try{return await createImageBitmap(f,{colorSpaceConversion:'none'})}catch(e){}
+ try{return await createImageBitmap(f)}catch(e){}
+ const img=new Image(),u=URL.createObjectURL(f);img.src=u;
+ try{await new Promise((r,j)=>{img.onload=r;img.onerror=j});return img}catch(e){}
+ throw new Error('Could not read "'+f.name+'" ('+Math.round(f.size/1024)+' KB, type '+(f.type||'unknown')+'). It may be another format saved as .jpg (HEIC, WebP, AVIF). Open it in Photoshop or Affinity, save as PNG or JPG, then try again.');
+}
+const crcT=(()=>{const t=[];for(let n=0;n<256;n++){let c=n;for(let k=0;k<8;k++)c=c&1?0xEDB88320^(c>>>1):c>>>1;t[n]=c>>>0}return t})();
+const crc=u=>{let c=~0;for(let i=0;i<u.length;i++)c=crcT[(c^u[i])&255]^(c>>>8);return ~c>>>0};
+function zip(fs){
+ const enc=new TextEncoder(),parts=[],cd=[];let off=0;
+ for(const f of fs){
+  const nm=enc.encode(f.name),cr=crc(f.data),sz=f.data.length;
+  const h=new DataView(new ArrayBuffer(30));
+  h.setUint32(0,0x04034b50,true);h.setUint16(4,20,true);h.setUint32(14,cr,true);h.setUint32(18,sz,true);h.setUint32(22,sz,true);h.setUint16(26,nm.length,true);
+  parts.push(h.buffer,nm,f.data);
+  const c=new DataView(new ArrayBuffer(46));
+  c.setUint32(0,0x02014b50,true);c.setUint16(4,20,true);c.setUint16(6,20,true);c.setUint32(16,cr,true);c.setUint32(20,sz,true);c.setUint32(24,sz,true);c.setUint16(28,nm.length,true);c.setUint32(42,off,true);
+  cd.push(c.buffer,nm);off+=30+nm.length+sz;
+ }
+ let cs=0;for(const q of cd)cs+=q.byteLength;
+ const e=new DataView(new ArrayBuffer(22));
+ e.setUint32(0,0x06054b50,true);e.setUint16(8,fs.length,true);e.setUint16(10,fs.length,true);e.setUint32(12,cs,true);e.setUint32(16,off,true);
+ return new Blob([...parts,...cd,e.buffer],{type:'application/zip'});
+}
+
+function render(it){
+ const W=it.w,H=it.h,d=it.ori.getContext('2d',{willReadFrequently:true}).getImageData(0,0,W,H),p=d.data,mode=$('mode').value,sel=$('bg').value;
+ const cs=[0,(W-1)*4,(H-1)*W*4,((H-1)*W+W-1)*4],avg=[0,1,2].map(j=>cs.reduce((s,o)=>s+p[o+j],0)/4);
+ let B;if(sel==='auto')B=mode==='glow'?(avg[0]+avg[1]+avg[2]>384?[255,255,255]:[0,0,0]):avg;else B=sel==='white'?[255,255,255]:[0,0,0];
+ const inner=mode==='glow'?'off':$('inner').value;
+ it.info=removeBG(d,W,H,B,mode,+$('tol').value,+$('soft').value,+$('shrink').value,{inner,minA:+$('minA').value,marks:it.marks[inner]||new Set()});
+ const r=document.createElement('canvas');r.width=W;r.height=H;r.getContext('2d').putImageData(d,0,0);
+ r.ox=0;r.oy=0;
+ return trim(r);
+}
+function trim(r){
+ if(!$('trim').checked)return r;
+ const W=r.width,H=r.height,p=r.getContext('2d').getImageData(0,0,W,H).data;let x0=W,y0=H,x1=-1,y1=-1;
+ for(let y=0;y<H;y++)for(let x=0;x<W;x++)if(p[(y*W+x)*4+3]){if(x<x0)x0=x;if(x>x1)x1=x;if(y<y0)y0=y;y1=y}
+ if(x1<0)return r;
+ const t=document.createElement('canvas');t.width=x1-x0+1;t.height=y1-y0+1;t.getContext('2d').drawImage(r,-x0,-y0);
+ t.ox=x0;t.oy=y0;return t;
+}
+/* preview-only colour tint on inside areas: blue = being removed, orange = being kept. Never exported. */
+function overlay(c,info,ox,oy){
+ const{lab,rem,W,H}=info,t=document.createElement('canvas');t.width=W;t.height=H;
+ const x=t.getContext('2d'),d=x.createImageData(W,H),q=d.data;
+ for(let i=0;i<lab.length;i++){const l=lab[i];if(!l)continue;const k=i*4;
+  if(rem.has(l)){q[k]=0;q[k+1]=110;q[k+2]=255;q[k+3]=110}else{q[k]=255;q[k+1]=120;q[k+2]=0;q[k+3]=140}}
+ x.putImageData(d,0,0);c.getContext('2d').drawImage(t,-ox,-oy);
+}
+function show(){
+ const it=items[cur],o=$('orig').checked,c=$('pv'),src=o?it.ori:resC;
+ c.width=src.width;c.height=src.height;c.getContext('2d').drawImage(src,0,0);
+ if(!o&&$('hl').checked&&it.info)overlay(c,it.info,resC.ox,resC.oy);
+ applyZoom();
+}
+function hint(){
+ const m=$('mode').value==='glow'?'off':$('inner').value;
+ $('innerHint').innerHTML=m==='off'?'Inside areas are untouched. Switch the dropdown above if you also want white/black removed from inside the drawing.'
+  :m==='pick'?'Click any white/black area on the preview to remove it. Click it again to bring it back. <span class="sw" style="background:#ff7800"></span>orange = still kept, <span class="sw" style="background:#006eff"></span>blue = removed.'
+  :'Every enclosed white/black area is removed. Click an area (like an eye white) to keep it. Click again to remove it. <span class="sw" style="background:#ff7800"></span>orange = kept, <span class="sw" style="background:#006eff"></span>blue = removed.';
+}
+function syncUI(){
+ const glow=$('mode').value==='glow',m=$('inner').value;
+ $('inner').disabled=glow;$('minA').disabled=glow||m!=='all';$('hl').disabled=glow||m==='off';$('clr').disabled=glow||m==='off';
+ $('vw').style.cursor=(!glow&&m!=='off')?'crosshair':'grab';
+ hint();
+}
+function update(fit){
+ if(!items.length)return;
+ try{resC=render(items[cur]);show();if(fit)fitZoom();
+  const m=$('mode').value==='glow'?'off':$('inner').value;
+  log('Preview: '+items[cur].name+' ('+items[cur].w+' x '+items[cur].h+'). '+(m==='off'?'Use the View on buttons to check the edges, then Download.':'Click areas on the preview to choose which inside white/black to remove or keep, then Download.')+($('mode').value==='glow'?'\n(Inside-area options do not apply in Glow mode.)':''))}
+ catch(e){log('Error: '+(e&&e.message||e))}
+}
+const sched=()=>{clearTimeout(timer);timer=setTimeout(update,150)};
+function applyZoom(){const c=$('pv');c.style.width=c.width*zoom+'px';c.style.height=c.height*zoom+'px';c.style.imageRendering=zoom>=2?'pixelated':'auto';$('zl').textContent=Math.round(zoom*100)+'%'}
+function setZoom(z,cx,cy){
+ const v=$('vw'),old=zoom,r=v.getBoundingClientRect();z=Math.min(16,Math.max(0.05,z));
+ const px=(cx===undefined?r.left+r.width/2:cx)-r.left,py=(cy===undefined?r.top+r.height/2:cy)-r.top;
+ const ix=(v.scrollLeft+px)/old,iy=(v.scrollTop+py)/old;zoom=z;applyZoom();v.scrollLeft=ix*z-px;v.scrollTop=iy*z-py;
+}
+function fitZoom(){const v=$('vw'),c=$('pv');zoom=Math.min(1,(v.clientWidth-4)/c.width,(v.clientHeight-4)/c.height);applyZoom();v.scrollLeft=0;v.scrollTop=0}
+$('zi').onclick=()=>setZoom(zoom*1.25);$('zo').onclick=()=>setZoom(zoom/1.25);$('zf').onclick=fitZoom;$('z1').onclick=()=>setZoom(1);
+$('vw').addEventListener('wheel',e=>{e.preventDefault();setZoom(zoom*(e.deltaY<0?1.15:1/1.15),e.clientX,e.clientY)},{passive:false});
+let drag=null,down=null;
+$('vw').onmousedown=e=>{drag={x:e.clientX,y:e.clientY,l:$('vw').scrollLeft,t:$('vw').scrollTop};down={x:e.clientX,y:e.clientY}};
+addEventListener('mouseup',()=>drag=null);
+addEventListener('mousemove',e=>{if(drag){$('vw').scrollLeft=drag.l-(e.clientX-drag.x);$('vw').scrollTop=drag.t-(e.clientY-drag.y)}});
+
+/* click on the preview = pick / keep an inside area (a drag to pan is ignored) */
+$('vw').addEventListener('click',e=>{
+ if(!down||Math.hypot(e.clientX-down.x,e.clientY-down.y)>4||e.target!==$('pv'))return;
+ const it=items[cur],m=$('inner').value;
+ if(!it||!it.info||!resC||$('orig').checked||m==='off'||$('mode').value==='glow')return;
+ const c=$('pv'),r=c.getBoundingClientRect(),info=it.info,W=info.W,H=info.H;
+ const px=Math.floor((e.clientX-r.left)*c.width/r.width)+resC.ox,py=Math.floor((e.clientY-r.top)*c.height/r.height)+resC.oy;
+ const rad=Math.min(20,Math.max(2,Math.ceil(6/zoom)));
+ let best=-1,bd=1e9;
+ for(let dy=-rad;dy<=rad;dy++)for(let dx=-rad;dx<=rad;dx++){
+  const x=px+dx,y=py+dy;if(x<0||y<0||x>=W||y>=H)continue;
+  const i=y*W+x;if(info.lab[i]){const dd=dx*dx+dy*dy;if(dd<bd){bd=dd;best=i}}
+ }
+ if(best<0){log('No white/black area under that click. Try clicking right in the middle of the area you want to change (you can lower Tolerance to be stricter, or raise it to catch off-white).');return}
+ const L=info.lab[best],set=it.marks[m];let hit=false;
+ for(const k of [...set])if(info.lab[k]===L){set.delete(k);hit=true}
+ if(!hit)set.add(best);
+ update();
+});
+$('clr').onclick=()=>{const m=$('inner').value;if(items.length&&m!=='off'){items[cur].marks[m].clear();update()}};
+
+document.querySelectorAll('button[data-bg]').forEach(b=>b.onclick=()=>{
+ document.querySelectorAll('button[data-bg]').forEach(x=>x.classList.toggle('on',x===b));$('vw').className='vw '+b.dataset.bg});
+$('orig').onchange=()=>items.length&&show();
+$('hl').onchange=()=>items.length&&show();
+$('tol').oninput=()=>{$('tv').textContent=$('tol').value;sched()};
+$('soft').oninput=()=>{$('sv').textContent=$('soft').value;sched()};
+$('shrink').oninput=()=>{$('kv').textContent=$('shrink').value;sched()};
+$('minA').oninput=()=>{$('mv').textContent=$('minA').value;sched()};
+['bg','trim'].forEach(i=>$(i).onchange=sched);
+$('mode').onchange=()=>{syncUI();sched()};
+$('inner').onchange=()=>{syncUI();sched()};
+$('sel').onchange=()=>{cur=+$('sel').value;update(true)};
+$('f').onchange=async()=>{
+ const fl=[...$('f').files];if(!fl.length)return;items=[];$('dl').disabled=true;$('sel').innerHTML='';
+ try{
+  for(let n=0;n<fl.length;n++){
+   log('Loading '+(n+1)+' of '+fl.length+'...');
+   const img=await loadImg(fl[n]),w=img.naturalWidth||img.width,h=img.naturalHeight||img.height;
+   const o=document.createElement('canvas');o.width=w;o.height=h;o.getContext('2d',{willReadFrequently:true}).drawImage(img,0,0);
+   items.push({name:fl[n].name,w,h,ori:o,info:null,marks:{pick:new Set(),all:new Set()}});$('sel').add(new Option(fl[n].name,n));
+  }
+  cur=0;$('dl').disabled=false;update(true);
+ }catch(e){log('Error: '+(e&&e.message||e))}
+};
+$('dl').onclick=async()=>{
+ $('dl').disabled=true;
+ try{
+  const outs=[];
+  for(let n=0;n<items.length;n++){log('Exporting '+(n+1)+' of '+items.length+'...');outs.push({name:items[n].name.replace(/\.[^.]+$/,'')+'-no-bg.png',data:await blobBytes(render(items[n]))})}
+  const one=outs.length===1,b=one?new Blob([outs[0].data],{type:'image/png'}):zip(outs);
+  const a=document.createElement('a');a.href=URL.createObjectURL(b);a.download=one?outs[0].name:'no-background-images.zip';a.click();
+  log('Downloaded '+(one?outs[0].name:outs.length+' images in a ZIP')+'.');
+ }catch(e){log('Error: '+(e&&e.message||e))}
+ $('dl').disabled=false;
+};
+syncUI();
+</script></body></html>
